@@ -1,0 +1,134 @@
+name: Build Tab5 firmware
+
+on:
+  pull_request:
+    paths: &build_paths
+      - 'source/**'
+      - '__main__.py'
+      - 'licenses/**'
+      - 'preview.png'
+      - '.github/workflows/build-firmware.yml'
+  push:
+    branches: [main]
+    paths: *build_paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tab5-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firmware:
+    name: ESP32-P4 / ${{ matrix.revision }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - revision: early
+            defaults: sdkconfig.defaults
+            setting: CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+          - revision: v3
+            defaults: sdkconfig.v3.defaults
+            setting: CONFIG_ESP32P4_REV_MIN_300=y
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build portrait and landscape images with ESP-IDF v6.1
+        env:
+          REVISION: ${{ matrix.revision }}
+          DEFAULTS: ${{ matrix.defaults }}
+          SETTING: ${{ matrix.setting }}
+        run: |
+          docker run --rm -v "$PWD:/project" -w /project \
+            -e REVISION -e DEFAULTS -e SETTING -e ESP_IDF_VERSION=6.1 -e IDF_COMPONENT_MANAGER=0 \
+            espressif/idf:v6.1 bash -eu -o pipefail -c '
+              for layout in portrait landscape; do
+                flag=OFF
+                dest="images/$REVISION"
+                if [[ $layout == landscape ]]; then
+                  flag=ON
+                  dest="images/landscape/$REVISION"
+                fi
+                idf.py -C source -B /project/build \
+                  -DSDKCONFIG=/project/build/sdkconfig \
+                  -DSDKCONFIG_DEFAULTS="/project/source/$DEFAULTS" \
+                  -DCLOCK_LANDSCAPE="$flag" reconfigure build
+                grep -Fx "$SETTING" build/sdkconfig
+                grep -Fx "CONFIG_IDF_TARGET_ESP32P4=y" build/sdkconfig
+                mkdir -p "$dest"
+                cp build/Tab5Clock.bin "$dest/"
+                if [[ $layout == portrait ]]; then
+                  cp build/bootloader/bootloader.bin build/partition_table/partition-table.bin "$dest/"
+                else
+                  if cmp -s "$dest/Tab5Clock.bin" "images/$REVISION/Tab5Clock.bin"; then
+                    echo "Portrait and landscape images are identical" >&2
+                    exit 1
+                  fi
+                fi
+              done
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ matrix.revision }}
+          path: images/
+          if-no-files-found: error
+          retention-days: 1
+
+  installer:
+    needs: firmware
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: images-*
+          path: images
+          merge-multiple: true
+      - name: Package and test USB installer
+        run: |
+          mkdir dist
+          python3 - <<'PY'
+          from datetime import datetime, timezone
+          from pathlib import Path
+          import runpy
+          from zipfile import ZipFile, ZIP_DEFLATED
+
+          prepare = runpy.run_path('__main__.py')['prepare_image']
+          sample = [(20000 + i, [1, 22, 16, 10], bytes(72)) for i in range(7)]
+          with ZipFile('dist/Tab5Clock.zip', 'w', ZIP_DEFLATED) as archive:
+              for revision in ('early', 'v3'):
+                  for folder, names in (
+                      (revision, ('bootloader.bin', 'partition-table.bin', 'Tab5Clock.bin')),
+                      (f'landscape/{revision}', ('Tab5Clock.bin',)),
+                  ):
+                      for name in names:
+                          path = Path('images', folder, name)
+                          if not path.stat().st_size:
+                              raise ValueError(f'Empty image: {path}')
+                          if name == 'Tab5Clock.bin':
+                              prepare(path.read_bytes(), datetime.now(timezone.utc), sample)
+                          archive.write(path, f'{folder}/{name}')
+              archive.write('__main__.py')
+              archive.write('preview.png')
+              for root in ('source', 'licenses'):
+                  for path in sorted(Path(root).rglob('*')):
+                      if path.is_file():
+                          archive.write(path)
+          PY
+          python3 -m zipfile -t dist/Tab5Clock.zip
+          python3 dist/Tab5Clock.zip --help
+          (cd dist && sha256sum Tab5Clock.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tab5Clock
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
