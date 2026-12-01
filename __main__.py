@@ -206,10 +206,17 @@ def main():
     last_problem=f"{port} でTab5から時刻同期の応答を受信できませんでした。"
     while time.monotonic()<deadline:
         try:
-            with serial.Serial(port,115200,timeout=.25,write_timeout=.5) as connection:
+            device=serial.Serial(port=None,baudrate=115200,timeout=.25,write_timeout=2)
+            device.dtr=False
+            device.rts=False
+            device.port=port
+            with device as connection:
                 pending=b""
+                next_send=0.0
                 while time.monotonic()<deadline:
-                    connection.write(f"\nSYNC {int(time.time())}\n".encode())
+                    if time.monotonic()>=next_send:
+                        connection.write(f"\nSYNC {int(time.time())}\n".encode())
+                        next_send=time.monotonic()+2
                     chunk=connection.read_until(b"\n",4096)
                     pending=(pending+chunk+connection.read(connection.in_waiting))[-8192:]
                     if b"CLOCK ERROR" in pending:
@@ -238,6 +245,8 @@ def main():
                             sys.exit(f"予報を更新できませんでした。--refresh で再試行できます。{exc}")
                         return
                     time.sleep(.25)
+        except serial.SerialTimeoutException:
+            sys.exit(f"{port} を開きましたが、Tab5への送信がタイムアウトしました。")
         except serial.SerialException as exc:
             last_problem=f"{port} のUSB通信に失敗しました。{exc}"
             time.sleep(.25)

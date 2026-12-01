@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <time.h>
 #include "driver/gpio.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "driver/i2c_master.h"
 #include "esp_cache.h"
 #include "esp_lcd_mipi_dsi.h"
@@ -370,6 +372,12 @@ static void import_install_week(nvs_handle_t storage, const char *install_footer
 }
 
 void app_main(void){
+    if(!usb_serial_jtag_is_driver_installed()){
+        usb_serial_jtag_driver_config_t usb=USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+        usb.rx_buffer_size=2048;
+        CHECK(usb_serial_jtag_driver_install(&usb));
+    }
+    usb_serial_jtag_vfs_use_driver();
     setup_display();
     cache=install_seed.week;
     nvs_handle_t storage;
