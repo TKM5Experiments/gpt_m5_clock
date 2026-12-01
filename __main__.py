@@ -203,13 +203,22 @@ def main():
             return
     print("USB時刻同期の応答を待っています（最大10秒）。", flush=True)
     deadline=time.monotonic()+10
+    last_problem=f"{port} でTab5から時刻同期の応答を受信できませんでした。"
     while time.monotonic()<deadline:
         try:
             with serial.Serial(port,115200,timeout=.25,write_timeout=.5) as connection:
+                pending=b""
                 while time.monotonic()<deadline:
                     connection.write(f"\nSYNC {int(time.time())}\n".encode())
-                    if b"CLOCK SYNCED" in connection.read_until(b"CLOCK SYNCED",4096):
-                        print("時計の起動と時刻設定を確認しました。")
+                    chunk=connection.read_until(b"\n",4096)
+                    pending=(pending+chunk+connection.read(connection.in_waiting))[-8192:]
+                    if b"CLOCK ERROR" in pending:
+                        sys.exit("Tab5は応答しましたが、システム時刻を設定できませんでした。")
+                    if b"CLOCK SYNCED" in pending or b"CLOCK VOLATILE" in pending:
+                        if b"CLOCK VOLATILE" in pending:
+                            print("時刻を設定しました。内蔵時計への保存に失敗したため、再起動後は再同期が必要です。")
+                        else:
+                            print("時計の起動と時刻設定を確認しました。")
                         if setup_command is not None:
                             connection.write(setup_command)
                             connection.timeout = 3
@@ -229,8 +238,9 @@ def main():
                             sys.exit(f"予報を更新できませんでした。--refresh で再試行できます。{exc}")
                         return
                     time.sleep(.25)
-        except serial.SerialException:
+        except serial.SerialException as exc:
+            last_problem=f"{port} のUSB通信に失敗しました。{exc}"
             time.sleep(.25)
-    sys.exit("USB時刻同期の応答がありません。--refresh で再試行できます。")
+    sys.exit(last_problem)
 if __name__=="__main__":
     main()

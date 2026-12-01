@@ -149,12 +149,12 @@ static bool read_time(struct tm *t){
     return gmtime_r(&japan,t)!=NULL;
 }
 
-static void synchronize(time_t epoch){
+static bool write_rtc(time_t epoch){
     struct tm utc;
     gmtime_r(&epoch,&utc);
     uint8_t data[]={0x10,enc(utc.tm_sec),enc(utc.tm_min),enc(utc.tm_hour),1<<utc.tm_wday,
         enc(utc.tm_mday),enc(utc.tm_mon+1),enc(utc.tm_year-100)};
-    if(i2c_master_transmit(rtc,data,sizeof(data),200)==ESP_OK) puts("CLOCK SYNCED");
+    return i2c_master_transmit(rtc,data,sizeof(data),200)==ESP_OK;
 }
 static const uint16_t charcoal=0x18e3, white=0xf79e, muted=0x9cf3, rule=0x3186, cyan=0x2e9f;
 static WeatherWeek cache;
@@ -396,6 +396,7 @@ void app_main(void){
     setvbuf(stdin,NULL,_IONBF,0);
     setenv("TZ","UTC0",1); tzset();
     gpio_set_direction(22,GPIO_MODE_OUTPUT);
+    bool system_synced=false;
     struct tm boot;
     if(read_time(&boot)){
         struct timeval tv={.tv_sec=mktime(&boot)-32400};
@@ -417,7 +418,10 @@ void app_main(void){
                commit_forecast(storage,footer)==ESP_OK){cache=downloaded;display_dirty=true;}
         }
         time_t ntp=network_take_time();
-        if(ntp>=1704067200 && ntp<4102444800LL) synchronize(ntp);
+        if(ntp>=1704067200 && ntp<4102444800LL){
+            system_synced=true; // SNTP has already set the system clock.
+            write_rtc(ntp);
+        }
         int c;
         while((c=getchar())!=EOF){
             if(c=='\n'||c=='\r'){
@@ -430,8 +434,12 @@ void app_main(void){
                 }
                 long long epoch=strncmp(input,"SYNC ",5)==0 ? strtoll(input+5,NULL,10) : 0;
                 if(epoch>=1704067200 && epoch<4102444800LL){
-                    synchronize(epoch);
-                    struct timeval tv={.tv_sec=epoch}; settimeofday(&tv,NULL);
+                    struct timeval tv={.tv_sec=epoch};
+                    if(settimeofday(&tv,NULL)==0){
+                        system_synced=true;
+                        puts(write_rtc(epoch)?"CLOCK SYNCED":"CLOCK VOLATILE");
+                    } else puts("CLOCK ERROR");
+                    fflush(stdout);
                 }
                 int day,offset;
                 if(sscanf(input,"WH %d %n",&day,&offset)==1 && day>=19723 && day<47482){
@@ -466,7 +474,10 @@ void app_main(void){
         TickType_t now=xTaskGetTickCount();
         if((TickType_t)(now-last_read)>=pdMS_TO_TICKS(1000)){
             last_read=now;
-            clock_valid=read_time(&t);
+            if(system_synced){
+                time_t japan=time(NULL)+9*3600;
+                clock_valid=gmtime_r(&japan,&t)!=NULL;
+            } else clock_valid=read_time(&t);
             minute=clock_valid?mktime(&t)/60:-1;
         }
         bool online=network_has_ip();
