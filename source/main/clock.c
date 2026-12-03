@@ -346,7 +346,7 @@ static void render(const struct tm *t,const char *footer,bool online){
                 label(1178+forecast_x_offset,y+6,buf,body,white);
             } else label(866+forecast_x_offset,y+6,"Awaiting update",body,muted);
         }
-    } else label(74,427+today_y_offset,"Waiting for clock sync",small,white);
+    } else label(64,380+today_y_offset,"--:--",big,white);
     label(704+forecast_x_offset,665+forecast_y_offset,footer[0]?footer:install_footer,tiny,muted);
     int motto_x=CLOCK_LANDSCAPE?1040:460, motto_y=CLOCK_LANDSCAPE?658:1208;
     for(int y=0;y<32;y++)
@@ -360,15 +360,16 @@ static const volatile struct {
     WeatherWeek week;
 } install_seed = { .marker="Tab5WeatherSeed1" };
 
-static void import_install_week(nvs_handle_t storage, const char *install_footer){
+static bool import_install_week(nvs_handle_t storage, const char *install_footer){
     uint32_t recorded=0, incoming=install_seed.fetched_at;
     size_t length=sizeof(recorded);
     if(!incoming || (nvs_get_blob(storage,"seed_id",&recorded,&length)==ESP_OK &&
-                     length==sizeof(recorded) && recorded==incoming)) return;
+                     length==sizeof(recorded) && recorded==incoming)) return false;
     if(nvs_set_blob(storage,"week_v1",&cache,sizeof(cache))==ESP_OK &&
        nvs_set_blob(storage,"wx_footer",install_footer,strlen(install_footer)+1)==ESP_OK &&
        nvs_set_blob(storage,"seed_id",&incoming,sizeof(incoming))==ESP_OK)
-        nvs_commit(storage);
+        return nvs_commit(storage)==ESP_OK;
+    return false;
 }
 
 void app_main(void){
@@ -384,8 +385,8 @@ void app_main(void){
     bool saved=nvs_flash_init()==ESP_OK && nvs_open("clock",NVS_READWRITE,&storage)==ESP_OK;
     char footer[footer_size]={0};
     size_t bytes=sizeof(outlook);
+    bool fresh_install=saved && import_install_week(storage,install_footer);
     if(saved){
-        import_install_week(storage,install_footer);
         size_t footer_bytes=sizeof(footer);
         if(nvs_get_blob(storage,"wx_footer",footer,&footer_bytes)!=ESP_OK) footer[0]=0;
         footer[sizeof(footer)-1]=0;
@@ -406,9 +407,16 @@ void app_main(void){
     gpio_set_direction(22,GPIO_MODE_OUTPUT);
     bool system_synced=false;
     struct tm boot;
-    if(read_time(&boot)){
-        struct timeval tv={.tv_sec=mktime(&boot)-32400};
-        settimeofday(&tv,NULL);
+    time_t epoch=read_time(&boot)?mktime(&boot)-9*3600:0;
+    time_t installed_at=install_seed.fetched_at;
+    // Use the PC timestamp once; replaying it on later boots would rewind the clock.
+    if(fresh_install && installed_at>=1704067200 && installed_at<4102444800LL && epoch<installed_at){
+        epoch=installed_at;
+        write_rtc(epoch);
+    }
+    if(epoch>=1704067200 && epoch<4102444800LL){
+        struct timeval tv={.tv_sec=epoch};
+        system_synced=settimeofday(&tv,NULL)==0;
     }
     size_t config_size=0;
     if(saved && nvs_get_blob(storage,"wifi_sta",NULL,&config_size)==ESP_OK && wifi_power_on())
@@ -485,7 +493,14 @@ void app_main(void){
             if(system_synced){
                 time_t japan=time(NULL)+9*3600;
                 clock_valid=gmtime_r(&japan,&t)!=NULL;
-            } else clock_valid=read_time(&t);
+            } else {
+                clock_valid=read_time(&t);
+                if(clock_valid){
+                    struct timeval tv={.tv_sec=mktime(&t)-9*3600};
+                    clock_valid=tv.tv_sec>=1704067200 && tv.tv_sec<4102444800LL;
+                    if(clock_valid) system_synced=settimeofday(&tv,NULL)==0;
+                }
+            }
             minute=clock_valid?mktime(&t)/60:-1;
         }
         bool online=network_has_ip();
